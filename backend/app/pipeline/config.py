@@ -6,6 +6,8 @@ that applies to that approach, and the detector settings.
 """
 from __future__ import annotations
 
+import math
+import re
 from dataclasses import asdict, dataclass, field, fields
 from typing import Any, Optional
 
@@ -120,8 +122,13 @@ class AnalysisConfig:
     def from_dict(cls, data: dict[str, Any] | None) -> "AnalysisConfig":
         data = data or {}
 
+        if not isinstance(data, dict):
+            raise ConfigError("configuration must be an object")
+
         def build(klass, values):
             values = values or {}
+            if not isinstance(values, dict):
+                raise ConfigError(f"{klass.__name__} must be an object")
             known = {f.name for f in fields(klass)}
             return klass(**{k: v for k, v in values.items() if k in known})
 
@@ -130,8 +137,15 @@ class AnalysisConfig:
             crossing=build(CrossingConfig, data.get("crossing")),
             detector=build(DetectorConfig, data.get("detector")),
             evidence=build(EvidenceConfig, data.get("evidence")),
-            frame_stride=max(1, int(data.get("frame_stride", 1))),
+            frame_stride=data.get("frame_stride", 1),
         )
+
+    def check(self) -> "AnalysisConfig":
+        """Check types and ranges of every value (input from the API is
+        untrusted). Coerces numbers in place; raises ConfigError with a
+        readable message. Returns self."""
+        _check_config(self)
+        return self
 
     def validate(self) -> list[str]:
         """Return a list of human-readable problems (empty if usable)."""
@@ -159,3 +173,119 @@ class AnalysisConfig:
             if abs(d) < 1:
                 problems.append("Approach point lies on the stop line; place it on the approach side.")
         return problems
+
+
+# --------------------------------------------------------------------------
+# Strict checking of untrusted configuration values
+# --------------------------------------------------------------------------
+
+class ConfigError(ValueError):
+    pass
+
+
+DEVICE_RE = re.compile(r"^(cpu|mps|cuda(:\d{1,2})?|\d{1,2}(,\d{1,2}){0,7})$")
+_LAMP_COLOURS = ("red", "amber", "green")
+
+
+def _num(name, v, lo, hi, integer=False):
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        raise ConfigError(f"{name} must be a number")
+    if not math.isfinite(v) or v < lo or v > hi:
+        raise ConfigError(f"{name} must be between {lo} and {hi}")
+    if integer:
+        if float(v) != int(v):
+            raise ConfigError(f"{name} must be a whole number")
+        return int(v)
+    return float(v)
+
+
+def _bool(name, v):
+    if not isinstance(v, bool):
+        raise ConfigError(f"{name} must be true or false")
+    return v
+
+
+def _point(name, v, lim=100000):
+    if not isinstance(v, (list, tuple)) or len(v) != 2:
+        raise ConfigError(f"{name} must be a point [x, y]")
+    return [_num(f"{name} x", v[0], -lim, lim), _num(f"{name} y", v[1], -lim, lim)]
+
+
+def _rect(name, v, lim=100000):
+    if not isinstance(v, (list, tuple)) or len(v) != 4:
+        raise ConfigError(f"{name} must be a rectangle [x, y, w, h]")
+    x, y, w, h = (_num(f"{name}[{i}]", a, -lim if i < 2 else 0, lim, integer=False) for i, a in enumerate(v))
+    return [int(round(x)), int(round(y)), int(round(w)), int(round(h))]
+
+
+def _str(name, v, maxlen, optional=False):
+    if v is None and optional:
+        return None
+    if not isinstance(v, str) or len(v) > maxlen:
+        raise ConfigError(f"{name} must be text of at most {maxlen} characters")
+    return v
+
+
+def _check_config(c: "AnalysisConfig") -> None:
+    s = c.signal
+    s.roi = _rect("signal.roi", s.roi)
+    if s.layout not in ("vertical", "horizontal", "custom"):
+        raise ConfigError("signal.layout must be vertical, horizontal or custom")
+    if s.lamps is not None:
+        if not isinstance(s.lamps, dict) or not set(s.lamps) <= set(_LAMP_COLOURS):
+            raise ConfigError("signal.lamps must map red/amber/green to rectangles")
+        s.lamps = {k: _rect(f"signal.lamps.{k}", v) for k, v in s.lamps.items()}
+    for k in ("sat_min", "val_min", "core_val", "peak_min"):
+        setattr(s, k, _num(f"signal.{k}", getattr(s, k), 0, 255, integer=True))
+    for k in ("min_score", "margin", "core_min", "core_margin", "weak_min"):
+        setattr(s, k, _num(f"signal.{k}", getattr(s, k), 0, 1))
+    s.brightness_ratio = _num("signal.brightness_ratio", s.brightness_ratio, 1, 10)
+    s.classifier_conf = _num("signal.classifier_conf", s.classifier_conf, 0.5, 0.999)
+    s.min_stable_frames = _num("signal.min_stable_frames", s.min_stable_frames, 1, 300, integer=True)
+    s.bridge_gap_s = _num("signal.bridge_gap_s", s.bridge_gap_s, 0, 10)
+    s.core_agreement = _bool("signal.core_agreement", s.core_agreement)
+    s.brightness_fallback = _bool("signal.brightness_fallback", s.brightness_fallback)
+    if s.reader not in ("hsv", "cnn", "hybrid", "agree"):
+        raise ConfigError("signal.reader must be hsv, cnn, hybrid or agree")
+    s.classifier = _str("signal.classifier", s.classifier, 1000, optional=True)
+    if not isinstance(s.samples, list) or len(s.samples) > 500:
+        raise ConfigError("signal.samples must be a list of at most 500 labelled frames")
+    clean = []
+    for i, smp in enumerate(s.samples):
+        if not isinstance(smp, dict) or str(smp.get("state", "")).lower() not in ("red", "amber", "yellow", "green"):
+            raise ConfigError(f"signal.samples[{i}] needs a state of red, amber or green")
+        clean.append({"t": _num(f"signal.samples[{i}].t", smp.get("t"), 0, 1e7), "state": str(smp["state"]).lower()})
+    s.samples = clean
+
+    x = c.crossing
+    if not isinstance(x.stop_line, (list, tuple)) or len(x.stop_line) != 2:
+        raise ConfigError("crossing.stop_line must be two points")
+    x.stop_line = [_point("crossing.stop_line", p) for p in x.stop_line]
+    x.approach_point = _point("crossing.approach_point", x.approach_point)
+    if x.approach_zone is not None:
+        if not isinstance(x.approach_zone, (list, tuple)) or not 3 <= len(x.approach_zone) <= 100:
+            raise ConfigError("crossing.approach_zone must have 3 to 100 points")
+        x.approach_zone = [_point("crossing.approach_zone", p) for p in x.approach_zone]
+    x.line_margin_px = _num("crossing.line_margin_px", x.line_margin_px, 0, 200)
+    x.min_approach_frames = _num("crossing.min_approach_frames", x.min_approach_frames, 1, 1000, integer=True)
+    x.segment_tolerance = _num("crossing.segment_tolerance", x.segment_tolerance, 0, 1)
+    x.red_grace_s = _num("crossing.red_grace_s", x.red_grace_s, 0, 5)
+
+    d = c.detector
+    d.model = _str("detector.model", d.model, 1000)
+    d.conf = _num("detector.conf", d.conf, 0.01, 0.99)
+    d.iou = _num("detector.iou", d.iou, 0.05, 0.95)
+    d.imgsz = _num("detector.imgsz", d.imgsz, 160, 1920, integer=True)
+    if d.device is not None and (not isinstance(d.device, str) or not DEVICE_RE.match(d.device)):
+        raise ConfigError("detector.device must be cpu, mps, cuda, cuda:N or GPU numbers such as 0 or 0,1")
+    d.tracker = _str("detector.tracker", d.tracker, 200)
+    if (not isinstance(d.vehicle_classes, list) or not 1 <= len(d.vehicle_classes) <= 30
+            or not all(isinstance(v, str) and 0 < len(v) <= 50 for v in d.vehicle_classes)):
+        raise ConfigError("detector.vehicle_classes must be a list of 1 to 30 class names")
+
+    e = c.evidence
+    e.pre_s = _num("evidence.pre_s", e.pre_s, 0, 30)
+    e.post_s = _num("evidence.post_s", e.post_s, 0, 30)
+    e.include_signal_uncertain = _bool("evidence.include_signal_uncertain", e.include_signal_uncertain)
+    e.h264 = _bool("evidence.h264", e.h264)
+    c.frame_stride = _num("frame_stride", c.frame_stride, 1, 30, integer=True)

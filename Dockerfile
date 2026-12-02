@@ -1,8 +1,13 @@
 # CPU image: dashboard + pipeline + evaluation scripts.
 #
 #   docker build -t redlight .
-#   docker run -p 8000:8000 -v "$PWD/data:/data" redlight
+#   docker run -p 8000:8000 -e RLV_PASSWORD='choose-a-long-password' -v "$PWD/data:/data" redlight
 #   open http://localhost:8000
+#
+# The container refuses to start without RLV_PASSWORD (it serves traffic
+# footage to anyone who can reach the port). Serve it over HTTPS behind a
+# reverse proxy and add -e RLV_COOKIE_SECURE=1 when it is reachable from a
+# network. It runs as an unprivileged user.
 #
 # No system packages are needed: ffmpeg comes from imageio-ffmpeg and OpenCV
 # is the headless build. Build arguments:
@@ -42,8 +47,11 @@ RUN --mount=type=secret,id=ca,required=false \
  && python tools/download_models.py \
  && cd backend && python -c "from ultralytics import YOLO; YOLO('yolo11n.pt')"
 
-ENV RLV_DATA_DIR=/data YOLO_CONFIG_DIR=/tmp/Ultralytics YOLO_OFFLINE=1
+RUN useradd --system --uid 10001 --home-dir /app --shell /usr/sbin/nologin rlv \
+ && mkdir -p /data && chown -R rlv:rlv /data
+ENV RLV_DATA_DIR=/data YOLO_CONFIG_DIR=/tmp/Ultralytics YOLO_OFFLINE=1 RLV_REQUIRE_AUTH=1
 VOLUME /data
+USER rlv
 WORKDIR /app/backend
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \

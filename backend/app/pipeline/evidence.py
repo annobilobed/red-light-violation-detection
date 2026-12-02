@@ -57,12 +57,13 @@ class TrackStore:
         cidx = {c: i for i, c in enumerate(classes)}
         arr = np.array([[r[0], r[1], cidx[r[2]], r[3], r[4], r[5], r[6], r[7]] for r in rows],
                        dtype=np.float64).reshape(-1, 8)
-        np.savez_compressed(path, rows=arr, classes=np.array(classes, dtype=object))
+        # Class names as a plain unicode array: loading never needs pickle.
+        np.savez_compressed(path, rows=arr, classes=np.array(classes, dtype=str))
 
     @classmethod
     def load(cls, path: str | Path) -> "TrackStore":
-        data = np.load(path, allow_pickle=True)
-        classes = list(data["classes"])
+        data = np.load(path, allow_pickle=False)
+        classes = [str(c) for c in data["classes"]]
         store = cls()
         for r in data["rows"]:
             store.by_frame[int(r[0])].append(Detection(

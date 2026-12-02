@@ -29,7 +29,60 @@ function readHash() {
   };
 }
 
-function App() {
+function Login({ onDone }) {
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const submit = async (e) => {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      await api.post("/api/login", { password });
+      onDone();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="login">
+      <form className="card" onSubmit={submit}>
+        <h3>Red-light violation detection</h3>
+        <p className="muted small">Research prototype. This dashboard contains traffic footage: sign in to continue.</p>
+        <label className="field">
+          <span>Password</span>
+          <input type="password" autoFocus value={password} onChange={(e) => setPassword(e.target.value)} />
+        </label>
+        <button className="primary wide" disabled={busy || !password}>
+          Sign in
+        </button>
+        {error && <div className="alert error">{String(error.message)}</div>}
+      </form>
+    </div>
+  );
+}
+
+function Root() {
+  const [auth, setAuth] = useState(null);
+  const check = () =>
+    api
+      .get("/api/auth-status")
+      .then(setAuth)
+      .catch(() => setAuth({ auth_required: false, logged_in: true }));
+  useEffect(() => {
+    check();
+    const onNeed = () => setAuth((a) => ({ ...(a || {}), auth_required: true, logged_in: false }));
+    window.addEventListener("rlv-login-required", onNeed);
+    return () => window.removeEventListener("rlv-login-required", onNeed);
+  }, []);
+  if (!auth) return null;
+  if (auth.auth_required && !auth.logged_in) return <Login onDone={check} />;
+  return <App authRequired={auth.auth_required} onLogout={() => api.post("/api/logout").then(check)} />;
+}
+
+function App({ authRequired, onLogout }) {
   const initial = readHash();
   const [tab, setTab] = useState(initial.tab);
   const [videoId, setVideoId] = useState(initial.video);
@@ -86,6 +139,11 @@ function App() {
               {label}
             </button>
           ))}
+          {authRequired && (
+            <button className="logout" onClick={onLogout}>
+              Sign out
+            </button>
+          )}
         </nav>
       </header>
       <div className="notice">
@@ -106,4 +164,4 @@ function App() {
   );
 }
 
-createRoot(document.getElementById("root")).render(<App />);
+createRoot(document.getElementById("root")).render(<Root />);

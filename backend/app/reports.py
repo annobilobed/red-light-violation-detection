@@ -26,24 +26,40 @@ OUTCOME_LABELS = {
 }
 
 
+FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _cell(value):
+    """Neutralise spreadsheet formula injection: text that starts with a
+    formula character is prefixed with an apostrophe so Excel, LibreOffice
+    and Google Sheets show it as text. Numbers are left alone."""
+    if isinstance(value, str) and value.startswith(FORMULA_PREFIXES):
+        return "'" + value
+    return value
+
+
 def events_csv(events: Iterable[dict]) -> str:
     buf = io.StringIO()
     w = csv.DictWriter(buf, fieldnames=CSV_FIELDS)
     w.writeheader()
     for e in events:
-        w.writerow({
-            "event_id": e["id"], "analysis_id": e["analysis_id"], "video": e.get("video_filename", ""),
-            "location": e.get("video_location", ""),
-            "cape_coast_footage": "yes" if e.get("video_is_cape_coast") else "no",
-            "track_id": e["track_id"], "vehicle_class": e["vehicle_class"], "outcome": e["outcome"],
-            "crossing_time_s": e["crossing_time_s"], "crossing_frame": e["crossing_frame"],
-            "signal_state_at_crossing": e["signal_state"], "red_onset_s": e["red_onset_s"],
-            "red_onset_exact": e["red_onset_exact"], "time_since_red_s": e["time_since_red_s"],
-            "detection_conf": e["det_conf"], "review_status": e["review_status"], "reviewer": e["reviewer"],
-            "review_note": e["review_note"], "reviewed_at": e["reviewed_at"],
-            "anonymisation_checked_by": e.get("anon_checked_by", "") if e.get("anon_checked") else "",
-        })
+        w.writerow({k: _cell(v) for k, v in _csv_row(e).items()})
     return buf.getvalue()
+
+
+def _csv_row(e: dict) -> dict:
+    return {
+        "event_id": e["id"], "analysis_id": e["analysis_id"], "video": e.get("video_filename", ""),
+        "location": e.get("video_location", ""),
+        "cape_coast_footage": "yes" if e.get("video_is_cape_coast") else "no",
+        "track_id": e["track_id"], "vehicle_class": e["vehicle_class"], "outcome": e["outcome"],
+        "crossing_time_s": e["crossing_time_s"], "crossing_frame": e["crossing_frame"],
+        "signal_state_at_crossing": e["signal_state"], "red_onset_s": e["red_onset_s"],
+        "red_onset_exact": e["red_onset_exact"], "time_since_red_s": e["time_since_red_s"],
+        "detection_conf": e["det_conf"], "review_status": e["review_status"], "reviewer": e["reviewer"],
+        "review_note": e["review_note"], "reviewed_at": e["reviewed_at"],
+        "anonymisation_checked_by": e.get("anon_checked_by", "") if e.get("anon_checked") else "",
+    }
 
 
 def summarise(events: list[dict], segments: Optional[list[dict]] = None) -> dict:
