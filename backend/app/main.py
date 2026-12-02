@@ -5,7 +5,11 @@ Data directory: $RLV_DATA_DIR (default backend/data).
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import os
+import secrets
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
@@ -17,17 +21,18 @@ from pydantic import BaseModel, Field
 
 from .pipeline.evidence import ffmpeg_available
 from .pipeline.privacy import haar_available
-from .service import BadRequest, NotFound, Service
+from .pipeline.config import DEVICE_RE
+from .service import BadRequest, NotFound, PayloadTooLarge, Service
 
 STATIC_DIR = Path(__file__).parent / "static"
 DEFAULT_DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 
 
 class VideoUpdate(BaseModel):
-    location: Optional[str] = None
+    location: Optional[str] = Field(None, max_length=300)
     is_cape_coast: Optional[bool] = None
-    session: Optional[str] = None
-    notes: Optional[str] = None
+    session: Optional[str] = Field(None, max_length=200)
+    notes: Optional[str] = Field(None, max_length=2000)
 
 
 class SignalTest(BaseModel):
@@ -46,20 +51,24 @@ class AnalysisRequest(BaseModel):
     model: Optional[str] = None
     conf: Optional[float] = Field(None, ge=0.01, le=0.99)
     frame_stride: Optional[int] = Field(None, ge=1, le=30)
-    device: Optional[str] = None
+    device: Optional[str] = Field(None, max_length=40, pattern=DEVICE_RE.pattern)
     imgsz: Optional[int] = Field(None, ge=160, le=1920)
-    tracker: Optional[str] = None
+    tracker: Optional[str] = Field(None, max_length=200)
 
 
 class Review(BaseModel):
-    status: str
-    reviewer: str = ""
-    note: str = ""
+    status: str = Field(..., max_length=20)
+    reviewer: str = Field("", max_length=100)
+    note: str = Field("", max_length=2000)
 
 
 class AnonCheck(BaseModel):
     checked: bool
-    reviewer: str = ""
+    reviewer: str = Field("", max_length=100)
+
+
+class Login(BaseModel):
+    password: str = Field(..., max_length=500)
 
 
 class EvidenceExport(BaseModel):
@@ -75,7 +84,65 @@ class AccidentRequest(BaseModel):
     before_s: float = 3.0
     after_s: float = 3.0
     anonymise: Optional[str] = None
-    model: Optional[str] = None
+    model: Optional[str] = Field(None, max_length=1000)
+
+
+SESSION_COOKIE = "rlv_session"
+SESSION_HOURS = 12
+UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+OPEN_PATHS = {"/api/health", "/api/login", "/api/logout", "/api/auth-status"}
+
+
+class _Auth:
+    """Optional password protection (set RLV_PASSWORD). A login sets a signed,
+    HttpOnly, SameSite=Strict cookie; sessions end after SESSION_HOURS or when
+    the server restarts (the signing key is random per process unless
+    RLV_SESSION_SECRET is set)."""
+
+    def __init__(self):
+        self.password = os.environ.get("RLV_PASSWORD") or None
+        if os.environ.get("RLV_REQUIRE_AUTH") == "1" and not self.password:
+            raise RuntimeError("RLV_REQUIRE_AUTH=1 but RLV_PASSWORD is not set: refusing to serve footage "
+                               "without a password. Set RLV_PASSWORD (or RLV_REQUIRE_AUTH=0 for a "
+                               "machine nobody else can reach).")
+        if self.password and len(self.password) < 8:
+            raise RuntimeError("RLV_PASSWORD must be at least 8 characters long.")
+        secret = os.environ.get("RLV_SESSION_SECRET")
+        self.key = secret.encode() if secret else secrets.token_bytes(32)
+        self.secure_cookie = os.environ.get("RLV_COOKIE_SECURE") == "1"
+        self._fails: dict[str, list[float]] = {}
+
+    @property
+    def enabled(self) -> bool:
+        return self.password is not None
+
+    def _sign(self, expiry: int) -> str:
+        return hmac.new(self.key, str(expiry).encode(), hashlib.sha256).hexdigest()
+
+    def token(self) -> str:
+        expiry = int(time.time()) + SESSION_HOURS * 3600
+        return f"{expiry}.{self._sign(expiry)}"
+
+    def valid(self, token: Optional[str]) -> bool:
+        if not token or "." not in token:
+            return False
+        exp, sig = token.split(".", 1)
+        if not exp.isdigit() or int(exp) < time.time():
+            return False
+        return hmac.compare_digest(sig, self._sign(int(exp)))
+
+    def check_password(self, given: str, client: str) -> bool:
+        now = time.time()
+        recent = [t for t in self._fails.get(client, []) if now - t < 300]
+        if len(recent) >= 10:            # 10 failures per 5 minutes per client
+            self._fails[client] = recent
+            return False
+        ok = hmac.compare_digest(given.encode(), self.password.encode())
+        if not ok:
+            recent.append(now)
+            time.sleep(0.5)
+        self._fails[client] = recent if not ok else []
+        return ok
 
 
 def create_app(data_dir: Optional[str | Path] = None) -> FastAPI:
@@ -86,11 +153,47 @@ def create_app(data_dir: Optional[str | Path] = None) -> FastAPI:
         yield
         app.state.service.shutdown()
 
+    auth = _Auth()
     app = FastAPI(title="Red-light violation detection prototype",
                   description="Research prototype. Alerts are POTENTIAL red-light violations for human review.",
                   version="1.0.0", lifespan=lifespan)
     svc = Service(data_dir)
     app.state.service = svc
+    app.state.auth = auth
+    allowed_origins = {o.strip().rstrip("/") for o in os.environ.get("RLV_ALLOWED_ORIGINS", "").split(",")
+                       if o.strip()}
+
+    @app.middleware("http")
+    async def security(request: Request, call_next):
+        path = request.url.path
+        # 1. Cross-site request block: browsers send Origin on cross-site
+        #    POST/PUT/PATCH/DELETE; it must match the host serving the app.
+        if request.method in UNSAFE_METHODS:
+            origin = request.headers.get("origin")
+            if origin and origin != "null":
+                origin_host = origin.rstrip("/").split("://", 1)[-1]
+                hosts = {request.headers.get("host", "")}
+                fwd = request.headers.get("x-forwarded-host")
+                if fwd:   # behind a reverse proxy that rewrites Host
+                    hosts.add(fwd.split(",")[0].strip())
+                same = origin_host in hosts
+                if not same and origin.rstrip("/") not in allowed_origins:
+                    return JSONResponse({"detail": "Cross-site request refused."}, status_code=403)
+            elif origin == "null":
+                return JSONResponse({"detail": "Cross-site request refused."}, status_code=403)
+        # 2. Password protection for the API and the API docs.
+        if auth.enabled and (path.startswith("/api/") or path in ("/docs", "/redoc", "/openapi.json")):
+            if path not in OPEN_PATHS and not auth.valid(request.cookies.get(SESSION_COOKIE)):
+                return JSONResponse({"detail": "Login required."}, status_code=401)
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        return response
+
+    @app.exception_handler(PayloadTooLarge)
+    async def _tl(_: Request, exc: PayloadTooLarge):
+        return JSONResponse({"detail": str(exc)}, status_code=413)
 
     @app.exception_handler(NotFound)
     async def _nf(_: Request, exc: NotFound):
@@ -105,8 +208,31 @@ def create_app(data_dir: Optional[str | Path] = None) -> FastAPI:
     def health():
         from .pipeline.privacy import FaceDetector
         return {"status": "ok", "ffmpeg": ffmpeg_available(), "haar_cascades": haar_available(),
-                "face_detector": FaceDetector().name,
-                "data_dir": str(svc.data)}
+                "face_detector": FaceDetector().name}
+
+    @app.get("/api/auth-status")
+    def auth_status(request: Request):
+        return {"auth_required": auth.enabled,
+                "logged_in": (not auth.enabled) or auth.valid(request.cookies.get(SESSION_COOKIE))}
+
+    @app.post("/api/login")
+    def login(body: Login, request: Request):
+        if not auth.enabled:
+            return {"ok": True}
+        client = request.client.host if request.client else "?"
+        if not auth.check_password(body.password, client):
+            return JSONResponse({"detail": "Wrong password (or too many attempts; wait 5 minutes)."},
+                                status_code=401)
+        resp = JSONResponse({"ok": True})
+        resp.set_cookie(SESSION_COOKIE, auth.token(), max_age=SESSION_HOURS * 3600, httponly=True,
+                        samesite="strict", secure=auth.secure_cookie, path="/")
+        return resp
+
+    @app.post("/api/logout")
+    def logout():
+        resp = JSONResponse({"ok": True})
+        resp.delete_cookie(SESSION_COOKIE, path="/", httponly=True, samesite="strict")
+        return resp
 
     @app.get("/api/models")
     def models():
@@ -122,8 +248,9 @@ def create_app(data_dir: Optional[str | Path] = None) -> FastAPI:
 
     # ---------------- videos ----------------
     @app.post("/api/videos", status_code=201)
-    def upload_video(file: UploadFile = File(...), location: str = Form(""), is_cape_coast: bool = Form(False),
-                     session: str = Form(""), notes: str = Form("")):
+    def upload_video(file: UploadFile = File(...), location: str = Form("", max_length=300),
+                     is_cape_coast: bool = Form(False), session: str = Form("", max_length=200),
+                     notes: str = Form("", max_length=2000)):
         return svc.add_video_from_stream(file.file, file.filename or "video.mp4", location, is_cape_coast,
                                          session, notes)
 
@@ -277,4 +404,17 @@ def create_app(data_dir: Optional[str | Path] = None) -> FastAPI:
     return app
 
 
-app = create_app()
+
+_app: Optional[FastAPI] = None
+
+
+def __getattr__(name: str):
+    """`uvicorn app.main:app` looks up `app` here. The application is built on
+    first access, not at import, so importing this module (tests, tools) has
+    no side effects: no data folder, database or password check."""
+    global _app
+    if name == "app":
+        if _app is None:
+            _app = create_app()
+        return _app
+    raise AttributeError(name)

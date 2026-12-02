@@ -29,9 +29,9 @@ from . import reports
 from .db import REVIEW_STATUSES, Database, now_iso
 from .pipeline.accident import make_sequence
 from .pipeline.calibration import calibrate as calibrate_thresholds
-from .pipeline.config import AnalysisConfig, SignalConfig
+from .pipeline.config import AnalysisConfig, ConfigError, SignalConfig
 from .pipeline.crossing import Crossing
-from .pipeline.detectors import TRACKERS, make_tracker, resolve_tracker, scenario_path_for
+from .pipeline.detectors import TRACKERS, make_tracker, scenario_path_for
 from .pipeline.evidence import (TrackStore, ffmpeg_available, probe_video, read_frame_at,
                                 render_event_evidence, render_snapshot)
 from .pipeline.privacy import MODES as ANON_MODES
@@ -55,6 +55,22 @@ class BadRequest(Exception):
     pass
 
 
+class PayloadTooLarge(Exception):
+    pass
+
+
+TEXT_LIMITS = {"location": 300, "session": 200, "notes": 2000}
+MAX_CALIBRATION_SAMPLES = 500
+LEGACY_TRACKERS = {"bytetrack.yaml", "botsort.yaml"}
+
+
+def _text(name: str, value, limit: int) -> str:
+    value = "" if value is None else str(value)
+    if len(value) > limit:
+        raise BadRequest(f"{name} must be at most {limit} characters")
+    return value
+
+
 def _safe_name(name: str) -> str:
     name = Path(name).name
     return re.sub(r"[^A-Za-z0-9._-]+", "_", name)[:120] or "video"
@@ -75,6 +91,7 @@ class Service:
         for sub in ("videos", "analyses", "exports", "accident", "models"):
             (self.data / sub).mkdir(parents=True, exist_ok=True)
         self.db = Database(self.data / "app.db")
+        self.max_upload = int(float(os.environ.get("RLV_MAX_UPLOAD_MB", "4096")) * 1024 * 1024)
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="analysis")
         self._cancel: dict[int, threading.Event] = {}
         self._futures: dict = {}
@@ -97,10 +114,26 @@ class Service:
         ext = Path(filename).suffix.lower()
         if ext not in VIDEO_EXTS:
             raise BadRequest(f"Unsupported file type '{ext}'. Use one of {sorted(VIDEO_EXTS)}.")
+        location, session, notes = (_text(k, v, TEXT_LIMITS[k]) for k, v in
+                                    (("location", location), ("session", session), ("notes", notes)))
         dest = self.data / "videos" / f"{uuid.uuid4().hex[:8]}_{_safe_name(filename)}"
-        with open(dest, "wb") as fh:
-            shutil.copyfileobj(stream, fh, length=1024 * 1024)
-        return self._register(dest, filename, location, is_cape_coast, session, notes)
+        written = 0
+        try:
+            with open(dest, "wb") as fh:
+                while True:
+                    chunk = stream.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > self.max_upload:
+                        raise PayloadTooLarge(
+                            f"Video is larger than the limit of {self.max_upload // (1024 * 1024)} MB "
+                            "(set RLV_MAX_UPLOAD_MB to change it).")
+                    fh.write(chunk)
+        except BaseException:
+            dest.unlink(missing_ok=True)
+            raise
+        return self._register(dest, _safe_name(filename), location, is_cape_coast, session, notes)
 
     def add_video_from_path(self, path: str | Path, location: str = "", is_cape_coast: bool = False,
                             session: str = "", notes: str = "", copy: bool = True) -> dict:
@@ -157,6 +190,9 @@ class Service:
 
     def update_video(self, vid: int, **fields) -> dict:
         self.get_video(vid)
+        for k in ("location", "session", "notes"):
+            if k in fields:
+                fields[k] = _text(k, fields[k], TEXT_LIMITS[k])
         self.db.update_video_meta(vid, **fields)
         return self.get_video(vid)
 
@@ -204,22 +240,71 @@ class Service:
             return self.default_config(vid)
         return AnalysisConfig.from_dict(cfg).to_dict()
 
+    # ---- allow-lists: only models, classifiers and trackers the server offers
+    def _allowed_model(self, model: str) -> str:
+        offered = {m["id"] for m in self.list_models()}
+        if model in offered:
+            return model
+        try:
+            resolved = str(Path(model).resolve())
+        except (OSError, ValueError, TypeError):
+            resolved = None
+        for m in offered:
+            if m not in ("scripted",) and Path(m).is_absolute() and str(Path(m).resolve()) == resolved:
+                return m
+        raise BadRequest(f"Unknown model {model!r}. Choose one of the models listed on the Analyse page; "
+                         "fine-tuned or exported models go in the data folder's models/ directory.")
+
+    def _allowed_classifier(self, path: Optional[str]) -> Optional[str]:
+        if not path:
+            return None
+        offered = {c["id"] for c in self.list_signal_classifiers()}
+        try:
+            resolved = str(Path(path).resolve())
+        except (OSError, ValueError, TypeError):
+            resolved = None
+        for c in offered:
+            if c == path or str(Path(c).resolve()) == resolved:
+                return c
+        raise BadRequest("Unknown signal classifier. Put trained classifiers in the data folder's models/ "
+                         "directory with 'signal' in the file name.")
+
+    @staticmethod
+    def _allowed_tracker(name: str) -> str:
+        if name in TRACKERS or name in LEGACY_TRACKERS:
+            return name
+        raise BadRequest(f"Unknown tracker {name!r}; choose one of {sorted(TRACKERS)}")
+
+    def _checked(self, cfg: AnalysisConfig) -> AnalysisConfig:
+        """Type/range checks plus allow-lists. Raises BadRequest."""
+        try:
+            cfg.check()
+        except ConfigError as exc:
+            raise BadRequest(f"Invalid configuration: {exc}") from exc
+        cfg.detector.model = self._allowed_model(cfg.detector.model)
+        cfg.detector.tracker = self._allowed_tracker(cfg.detector.tracker)
+        cfg.signal.classifier = self._allowed_classifier(cfg.signal.classifier)
+        return cfg
+
+    def _config_from(self, data) -> AnalysisConfig:
+        try:
+            return self._checked(AnalysisConfig.from_dict(data))
+        except (ConfigError, TypeError) as exc:
+            raise BadRequest(f"Invalid configuration: {exc}") from exc
+
     def save_config(self, vid: int, data: dict) -> dict:
         self.get_video(vid)
-        try:
-            cfg = AnalysisConfig.from_dict(data)
-        except (TypeError, ValueError) as exc:
-            raise BadRequest(f"Invalid configuration: {exc}") from exc
+        cfg = self._config_from(data)
         self.db.set_video_config(vid, cfg.to_dict())
         return {"config": cfg.to_dict(), "problems": cfg.validate()}
 
     def test_signal(self, vid: int, t: float, signal: dict) -> dict:
-        frame = read_frame_at(self._video_path(vid), max(0.0, t))
+        scfg = self._config_from({"signal": signal}).signal
         try:
-            scfg = AnalysisConfig.from_dict({"signal": signal}).signal
             rects = lamp_rects(scfg)
         except (TypeError, ValueError, KeyError) as exc:
             raise BadRequest(f"Invalid signal settings: {exc}") from exc
+        frame = read_frame_at(self._video_path(vid), max(0.0, t))
         reading = read_signal(frame, scfg)
         out = reading.to_dict()
         out["lamp_rects"] = {k: list(v) for k, v in rects.items()}
@@ -233,18 +318,20 @@ class Service:
         """Search HSV thresholds that read the labelled frames best (see
         pipeline/calibration.py). Does not save anything."""
         path = self._video_path(vid)
+        scfg = self._config_from({"signal": signal}).signal
         try:
-            scfg = AnalysisConfig.from_dict({"signal": signal}).signal
             lamp_rects(scfg)
         except (TypeError, ValueError, KeyError) as exc:
             raise BadRequest(f"Invalid signal settings: {exc}") from exc
         if not samples:
             raise BadRequest("Label some frames first (at least 3 of each colour you can find).")
+        if len(samples) > MAX_CALIBRATION_SAMPLES:
+            raise BadRequest(f"At most {MAX_CALIBRATION_SAMPLES} labelled samples can be calibrated at once.")
         frames = []
         for smp in samples:
             try:
                 frames.append((read_frame_at(path, max(0.0, float(smp["t"]))), str(smp["state"])))
-            except (KeyError, ValueError) as exc:
+            except (KeyError, ValueError, TypeError) as exc:
                 raise BadRequest(f"Bad sample {smp}: {exc}") from exc
         try:
             return calibrate_thresholds(frames, scfg, max_wrong_rate=max_wrong_rate)
@@ -284,19 +371,16 @@ class Service:
         if model:
             cfg.detector.model = model
         if conf is not None:
-            cfg.detector.conf = float(conf)
+            cfg.detector.conf = conf
         if frame_stride:
-            cfg.frame_stride = max(1, int(frame_stride))
+            cfg.frame_stride = frame_stride
         if device:
             cfg.detector.device = device
         if imgsz:
-            cfg.detector.imgsz = int(imgsz)
+            cfg.detector.imgsz = imgsz
         if tracker:
-            try:
-                resolve_tracker(tracker)
-            except ValueError as exc:
-                raise BadRequest(str(exc)) from exc
             cfg.detector.tracker = tracker
+        cfg = self._checked(cfg)
         problems = cfg.validate()
         if problems:
             raise BadRequest("Configuration incomplete: " + " ".join(problems))
@@ -559,7 +643,7 @@ class Service:
         tracker = None
         if model:
             cfg = AnalysisConfig.from_dict(self.get_config(vid)).detector
-            cfg.model = model
+            cfg.model = self._allowed_model(model)
             tracker = make_tracker(cfg, path)
         out = self.data / "accident" / f"video{vid}_{uuid.uuid4().hex[:6]}"
         try:

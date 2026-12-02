@@ -183,6 +183,10 @@ The persistent notice and the Cape Coast badges enforce the wording rules.
 
 A 60 s, 15 fps top-down junction with a scripted signal cycle (G 0–12, A 12–15, R 15–30, G 30–42, A 42–45, R 45–60 s), single-frame LED flicker, a 2 s occlusion of the signal, and 12 vehicles. Each vehicle covers one rule: lawful on green or amber; entered on amber and still in the junction at red; 0.1 s before red; 1, 3 and 9 s after red; stopped at the line and went on green; oncoming traffic off the stop line; crossing while the signal is hidden. It is test material only and never a result.
 
-## 13. Deployment (`Dockerfile`)
+## 13. Security
 
-A CPU image that needs no system packages (ffmpeg from `imageio-ffmpeg`, headless OpenCV) and bakes in YOLO11n and the face detector, so it runs offline. It was built and run here with networking disabled: the health check passed, the full test suite passed inside the container, and a YOLO analysis completed.
+See the README's Security section. In short: optional password login with a signed HttpOnly, SameSite=Strict cookie (required in Docker); allow-lists for models, classifiers and trackers (model files are pickles and are never loaded from a request path); strict type and range checks on every configuration value; an Origin check against cross-site requests; upload size and text length limits; CSV formula neutralising; no pickle in stored data; no shell commands; security headers. `backend/tests/test_security.py` holds one regression test per protection.
+
+## 14. Deployment (`Dockerfile`)
+
+A CPU image that needs no system packages (ffmpeg from `imageio-ffmpeg`, headless OpenCV), bakes in YOLO11n and the face detector so it runs offline, runs as the unprivileged user `rlv`, and refuses to start without `RLV_PASSWORD`. It was built and run here with networking disabled: the health check passed, the full test suite passed inside the container, and a YOLO analysis completed.

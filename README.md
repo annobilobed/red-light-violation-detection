@@ -39,10 +39,10 @@ docker build -t redlight .
 ```
 
 ```bash
-docker run -p 8000:8000 -v "$PWD/data:/data" redlight
+docker run -p 8000:8000 -e RLV_PASSWORD='choose-a-long-password' -v "$PWD/data:/data" redlight
 ```
 
-The image needs no system packages and bakes in YOLO11n and the face detector, so it runs offline. If Docker Hub rate-limits you, add `--build-arg BASE_IMAGE=mirror.gcr.io/library/python:3.12-slim`. Behind a TLS-inspecting proxy, add `--secret id=ca,src=/path/to/proxy-ca.crt` (used only while downloading, never stored in the image).
+The image needs no system packages, bakes in YOLO11n and the face detector (so it runs offline), runs as an unprivileged user, and **refuses to start without `RLV_PASSWORD`**, because a container is usually reachable from other machines. If Docker Hub rate-limits you, add `--build-arg BASE_IMAGE=mirror.gcr.io/library/python:3.12-slim`. Behind a TLS-inspecting proxy, add `--secret id=ca,src=/path/to/proxy-ca.crt` (used only while downloading, never stored in the image).
 
 ## Run the dashboard
 
@@ -143,6 +143,25 @@ docs/HOW_IT_WORKS.md    component-by-component explanation
 - Detection, tracking, signal-state recognition and end-to-end violation detection are evaluated separately, each with its own metrics.
 - Results from footage not marked as Cape Coast carry a "Not Cape Coast footage" label in the dashboard, CSV, PDF and ZIP.
 - Evidence meant for sharing is anonymised automatically (faces, plate regions and drivers are blurred). Plates are never read. A person must check anonymised files before publishing them.
+
+## Security
+
+The dashboard holds traffic footage, which is personal data. By default `uvicorn` listens only on this computer (127.0.0.1), and no password is needed. Before making it reachable from any other machine:
+
+- **Set a password:** `RLV_PASSWORD` (at least 8 characters). Everything except the health check then requires a login; sessions last 12 hours, use an HttpOnly, SameSite=Strict cookie, and end when the server restarts (set `RLV_SESSION_SECRET` to keep them across restarts). Ten failed logins in five minutes lock that client out for five minutes. `RLV_REQUIRE_AUTH=1` makes the server refuse to start without a password (the Docker image sets it).
+- **Use HTTPS** via a reverse proxy, and set `RLV_COOKIE_SECURE=1`. If the proxy rewrites the `Host` header and does not send `X-Forwarded-Host`, list the public address in `RLV_ALLOWED_ORIGINS` (e.g. `https://rlv.example.org`).
+
+Built-in protections, each covered by `backend/tests/test_security.py`:
+
+- Only models, signal classifiers and trackers the server lists can be used. YOLO weights are Python pickles, so a model path from a request is never loaded.
+- Every configuration value is type- and range-checked; malformed input gets a 400 error, never a crash.
+- Requests that change data from another website are refused (Origin check); responses carry `nosniff`, `DENY` framing and `no-referrer` headers.
+- Uploads are limited to `RLV_MAX_UPLOAD_MB` (default 4096); file names are sanitised; only export and accident files are downloadable, with path checks.
+- CSV exports neutralise spreadsheet formulas (`=`, `+`, `-`, `@`).
+- Stored tracks load without pickle; the server never runs a shell.
+- Ultralytics' usage analytics are switched off.
+
+Dependencies were checked with `pip-audit` and `npm audit` (no known vulnerabilities on 2 December 2026); re-run them before deployment. Video files are decoded by OpenCV/FFmpeg: keep those packages up to date, and only analyse footage from trusted sources.
 
 ## Citation
 

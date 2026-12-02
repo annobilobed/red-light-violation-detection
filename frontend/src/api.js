@@ -7,6 +7,10 @@ async function request(method, url, body) {
     opts.body = JSON.stringify(body);
   }
   const res = await fetch(url, opts);
+  if (res.status === 401 && !url.startsWith("/api/login")) {
+    // Session expired or not logged in: show the login screen.
+    window.dispatchEvent(new Event("rlv-login-required"));
+  }
   if (res.status === 204) return null;
   const text = await res.text();
   let data = null;
@@ -39,6 +43,7 @@ export const api = {
       xhr.open("POST", "/api/videos");
       xhr.upload.onprogress = (e) => e.lengthComputable && onProgress?.(e.loaded / e.total);
       xhr.onload = () => {
+        if (xhr.status === 401) window.dispatchEvent(new Event("rlv-login-required"));
         let data = null;
         try {
           data = JSON.parse(xhr.responseText);

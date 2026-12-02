@@ -34,6 +34,8 @@ Not verified (needs Cape Coast data):
 - Anonymisation recall on Ghanaian plates and local scenes (the human sign-off stays mandatory).
 - The CPU-only PyTorch Docker build (the CPU wheel index was blocked here; built with PyPI torch, 10.5 GB image).
 
+Security and testing pass (2 Dec 2026): 175 tests pass locally and inside the Docker image (1 skipped: needs a trained signal classifier). Added: allow-lists for models/classifiers/trackers, strict config checking (`AnalysisConfig.check`), optional password login (`RLV_PASSWORD`, required in Docker), Origin check, upload/text limits, CSV formula neutralising, pickle-free track storage, non-root container, lazy app creation (importing `app.main` has no side effects). `pip-audit` and `npm audit`: no known vulnerabilities. Code is public at github.com/annobilobed/red-light-violation-detection (release v1.0.0).
+
 ## Remaining work, in order
 1. Record Cape Coast footage; at each site calibrate signal reading on the Configure page (label frames per lighting condition).
 2. Annotate (CVAT), `agreement.py`, `split_sessions.py`, `train.py` (3 seeds × 2 models), `detector_val.py`, `compare_models.py`.
@@ -44,6 +46,7 @@ Not verified (needs Cape Coast data):
 
 ## Conventions
 - Python 3.10+. Keep `runner.py` free of DB and web code (it returns plain data).
+- Never load a model, classifier or tracker path from a request without the service allow-lists (`Service._checked`); add a security test for any new input.
 - Load YOLO models with `detectors.load_yolo()` (disables Ultralytics analytics).
 - Signal decisions live in one function, `signal_state.decide_arrays`, used by both the reader and calibration; change it there only.
 - OpenCV must stay 4.x (OpenCV 5 dropped `cv2.CascadeClassifier`); use `opencv-python`, not both it and `-headless`.

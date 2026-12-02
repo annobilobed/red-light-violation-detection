@@ -230,7 +230,7 @@ def test_cancel_and_delete(client, video):
 
 def test_bad_tracker_rejected(client, video):
     r = client.post("/api/analyses", json={"video_id": video["id"], "model": "scripted", "tracker": "deepsort"})
-    assert r.status_code == 400 and "unknown tracker" in r.json()["detail"]
+    assert r.status_code == 400 and "unknown tracker" in r.json()["detail"].lower()
 
 
 def test_not_found(client):
