@@ -21,8 +21,8 @@ authors:
     affiliation: "Department of Computer Science, University of Cape Coast, Ghana"
 license: MIT
 repository-code: "https://github.com/annobilobed/red-light-violation-detection"
-version: "1.0.0"
-date-released: "2026-11-20"
+version: "1.1.1"
+date-released: "2026-12-03"
 keywords:
   - red-light violation
   - computer vision
