@@ -1,5 +1,7 @@
 # Red-light violation detection: research prototype
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24764638.svg)](https://doi.org/10.5281/zenodo.24764638)
+
 Prototype for the paper *AI-Based Detection of Red-Light Violations at Urban Intersections Using Lightweight Computer Vision: A Case Study of Cape Coast, Ghana* (China–Africa Urban Development Forum, UCC, December 2026).
 
 **Recorded traffic video → YOLO11 (nano; medium as baseline) + ByteTrack → signal state read by HSV colour rules from a region you mark → stop-line crossing test → *potential* red-light violations → human review in a dashboard → CSV/PDF reports and anonymised evidence.**
@@ -165,7 +167,9 @@ Dependencies were checked with `pip-audit` and `npm audit` (no known vulnerabili
 
 ## Citation
 
-If you use this software, cite it with the DOI shown on the repository's Zenodo badge (GitHub's "Cite this repository" button uses `CITATION.cff`).
+If you use this software, please cite it (GitHub's "Cite this repository" button uses `CITATION.cff`):
+
+> Annobil, O., Wiredu, A., & Arhin, G. (2026). *Red-light violation detection: a lightweight computer vision prototype (Cape Coast case study)* (Version 1.1.0) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24764638
 
 ## Licence
 
